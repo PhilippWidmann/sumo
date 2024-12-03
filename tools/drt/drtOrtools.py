@@ -405,21 +405,6 @@ def run(penalty_factor: str | int, end: int = None, interval: int = 30, time_lim
         timestep += interval
 
     # Finish
-    ### Additional output  # Todo Philipp: Remove this
-    df_hourly_distances = pd.DataFrame()
-    empty_hours = []
-    for hour, dict_hour in hourly_distances.items():
-        if dict_hour == {}:
-            empty_hours.append(hour)
-            continue
-        for id_vehicle, distance in dict_hour.items():
-            df_hourly_distances.loc[hour, id_vehicle] = distance
-    for h in empty_hours:
-        df_hourly_distances.loc[h] = 0
-    df_hourly_distances = df_hourly_distances.fillna(0).sort_index()
-    df_hourly_distances.index.name = 'hour'
-    df_hourly_distances.to_csv(os.path.join(debug_output_path, 'hourly_vehicle_distances.out.csv'))
-    ### End additional output
     sys.stdout.flush()
 
 
