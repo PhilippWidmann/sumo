@@ -491,7 +491,7 @@ def create_energy_dimension(data: orToolsDataModel.ORToolsDataModel,
         routing.AddVariableMinimizedByFinalizer(energy_dimension.SlackVar(index))
         # Visiting charging opportunities is optional
         # In particular we assume no passengers can enter/exit at charging opportunities
-        # routing.AddDisjunction([index], 1)
+        routing.AddDisjunction([index], 1)
         routing.AddToAssignment(energy_dimension.SlackVar(index))
     for vehicle in data.vehicles:
         # Start CumulVar with the used energy, no slack needed

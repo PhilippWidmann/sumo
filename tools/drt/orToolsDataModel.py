@@ -456,6 +456,7 @@ def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include
                     if isinstance(from_node_object, ChargingOpportunity):
                         energy_matrix[ii][jj] = - from_node_object.available_energy
                     else:
+                        cost_matrix[ii][jj] = 999999
                         energy_matrix[ii][jj] = 1 * vehicles[0].get_energy_capacity(include_charging)
                 continue
 
