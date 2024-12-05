@@ -37,7 +37,6 @@ import traci._person
 import traci._simulation
 
 SPEED_DEFAULT = 20  # default vehicle speed in m/s
-VERBOSE_PHILIPP = False  # Todo Philipp: remove this and all references
 
 
 class CostType(Enum):
@@ -222,6 +221,7 @@ class ORToolsDataModel:
     vehicles: list[Vehicle]
     cost_type: CostType
     include_charging: bool
+    vehicle_distances: dict[str, float]
 
     def __str__(self):
         return f'number of vehicles: {self.num_vehicles}, ...'
@@ -352,7 +352,7 @@ def reject_late_reservations(data_reservations: list[Reservation], waiting_time:
     for data_reservation in data_reservations:
         if not data_reservation.vehicle and data_reservation.reservation.reservationTime + waiting_time < timestep:
             for person in data_reservation.get_persons():
-                if person: # Todo Philipp: restore this and report bug (sometimes reservations remain without person)!
+                if person: # Sometimes, a reservation will remain after deletion of the actual person (unsure if bug)
                     traci.person.removeStages(person)
             rejected_reservations.append(data_reservation)
         else:
@@ -416,7 +416,7 @@ def get_available_energy_of_node_object(node_object: NodeObject, include_energy:
 
 
 # TODO: If cost_type is TIME, remove cost_matrix and cost_dict.
-def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include_charging: bool):
+def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include_charging: bool, energy_consumption_estimate: float):
     """Get cost matrix between edges.
     Index in cost matrix is the same as the node index of the constraint solver."""
 
@@ -432,7 +432,7 @@ def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include
     dropOffDuration = 0 if dropOffDuration_param == '' else round(float(dropOffDuration_param))
     # estimate average energy consumption using all vehicles
     vehicles = [v for v in node_objects if isinstance(v, Vehicle)]
-    energy_consumption_estimate = get_energy_consumption_estimate([v.id_vehicle for v in vehicles], include_charging)
+
 
     n_edges = len(node_objects)
     time_matrix = np.zeros([n_edges, n_edges], dtype=int)
@@ -451,7 +451,7 @@ def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include
                 time_matrix[ii][jj] = 0
                 cost_matrix[ii][jj] = 0
                 energy_matrix[ii][jj] = 0
-                if to_node_object == 'depot':
+                if include_charging and to_node_object == 'depot':
                     # Require high final charging level to avoid vehicles stranding somewhere
                     if isinstance(from_node_object, ChargingOpportunity):
                         energy_matrix[ii][jj] = - from_node_object.available_energy
@@ -465,7 +465,7 @@ def get_cost_matrix(node_objects: list[NodeObject], cost_type: CostType, include
                 if edge_from == edge_to:
                     # This assumes that there is only one stopping point per edge and thus no travel is necessary
                     # as passengers are picked up/dropped off from the same place.
-                    # Todo Philipp: This assumption makes sense for trains, but check for buses etc.
+                    # Todo: This assumption makes sense for trains, but check for buses etc.
                     travel_time_dict[(edge_from, edge_to)] = 0
                     travel_distance_dict[(edge_from, edge_to)] = 0
                 else:
@@ -554,26 +554,24 @@ def get_penalty(penalty_factor: str | int, cost_matrix: list[list[int]]) -> int:
         return penalty_factor
 
 
-# Todo Philipp: This global var is a hacky workaround for keeping previous values
-#     because the distance counter returns error values for parked vehicles
-PREVIOUS_DISTANCES = dict()
-def get_energy_consumption_estimate(fleet: list[str], include_charging: bool) -> float:
+def get_energy_consumption_estimate(fleet: list[str], include_charging: bool, previous_distances,
+                                    verbose: bool) -> tuple[float, dict[str, float]]:
     if not include_charging:
-        return 0
-    global PREVIOUS_DISTANCES
+        return 0, {}
 
     energy_used = 0
     for id_vehicle in fleet:
-        PREVIOUS_DISTANCES[id_vehicle] = max(PREVIOUS_DISTANCES.get(id_vehicle, 0),
+        previous_distances[id_vehicle] = max(previous_distances.get(id_vehicle, 0),
                                              traci.vehicle.getDistance(id_vehicle))
         energy_used += float(traci.vehicle.getParameter(id_vehicle, "device.battery.totalEnergyConsumed"))
-    if sum(PREVIOUS_DISTANCES.values()) < 10000:
+    if sum(previous_distances.values()) < 10000:
+        # Ignore initial estimates as they are often significantly too high due to initial acceleration
         Wh_per_m = 0
     else:
-        Wh_per_m = energy_used / sum(PREVIOUS_DISTANCES.values())
-    print(Wh_per_m)
-    #return 1.5 # Todo Philipp: Remove this!
-    return Wh_per_m
+        Wh_per_m = energy_used / sum(previous_distances.values())
+    if verbose:
+        print(f'Estimated vehicle energy consumption {Wh_per_m} Wh/m')
+    return Wh_per_m, previous_distances
 
 
 def round_up_to_next_power_of_10(n: int) -> int:

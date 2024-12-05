@@ -16,6 +16,7 @@
 # @author  Philip Ritzer
 # @author  Johannes Rummel
 # @author  Mirko Barthauer
+# @author  Philipp Widmann
 # @date    2021-12-16
 
 """
@@ -28,8 +29,6 @@ from typing import List, Dict, Tuple
 import os
 import sys
 import argparse
-
-import pandas as pd
 
 import ortools_pdp
 import orToolsDataModel
@@ -72,6 +71,7 @@ def create_data_model(sumo_fleet: list[str], cost_type: orToolsDataModel.CostTyp
                       fix_allocation: bool, solution_requests: TranslatedSolutions | None, penalty_factor: str | int,
                       data_reservations: list[orToolsDataModel.Reservation],
                       charging_opportunities: list[orToolsDataModel.ChargingOpportunity],
+                      vehicle_distances: dict[str, float],
                       timestep: float, verbose: bool) -> orToolsDataModel.ORToolsDataModel:
     """Creates the data for the problem."""
     include_charging = charging_opportunities != []
@@ -110,8 +110,10 @@ def create_data_model(sumo_fleet: list[str], cost_type: orToolsDataModel.CostTyp
         # TODO support more than one vehicle type
     else:
         type_vehicle = types_vehicles_unique[0]
+    energy_consumption_estimate, vehicle_distances = orToolsDataModel.get_energy_consumption_estimate(
+        [v.id_vehicle for v in vehicles], include_charging, vehicle_distances, verbose)
     cost_matrix, time_matrix, energy_matrix = \
-        orToolsDataModel.get_cost_matrix(node_objects, cost_type, include_charging)
+        orToolsDataModel.get_cost_matrix(node_objects, cost_type, include_charging, energy_consumption_estimate)
 
     # safe cost and time matrix
     if verbose:
@@ -179,6 +181,7 @@ def create_data_model(sumo_fleet: list[str], cost_type: orToolsDataModel.CostTyp
         vehicles=vehicles,
         cost_type=cost_type,
         include_charging=include_charging,
+        vehicle_distances=vehicle_distances
     )
     return data
 
@@ -227,6 +230,64 @@ def solution_by_requests(solution_ortools: ortools_pdp.ORToolsSolution | None,
     return solution_requests
 
 
+def execute_requests(solution_requests, fleet, fix_allocation, include_charging, verbose):
+    for index_vehicle, vehicle_requests in solution_requests.items():  # for each vehicle
+        id_vehicle = fleet[index_vehicle]
+        # First, dispatch the taxi for all customer reservations
+        reservations_order = [res.reservation.id for res in vehicle_requests[0]
+                              if isinstance(res, orToolsDataModel.Reservation)]  # [0] for route
+        if verbose:
+            print(f"Dispatching {id_vehicle} with {reservations_order}")
+            print(f"Costs for {id_vehicle}: {vehicle_requests[1]}")
+        if fix_allocation and not reservations_order:  # ignore empty reservations if allocation is fixed
+            continue
+        if reservations_order:
+            traci.vehicle.dispatchTaxi(id_vehicle, reservations_order)  # overwrite existing dispatch
+
+        if include_charging:
+            # Then, manually insert charging station stops at appropriate points
+            def extract_reservation_ids(stop_data: StopData):
+                # We extract the reservation ids from the actType, which has the form
+                # "pickup person_id_1 (reservation_id_1),pickup person_id_2(reservation_id_2)"
+                if not ('pickup' in stop_data.actType or 'dropOff' in stop_data.actType):
+                    return None
+                reservation_ids = []
+                for res_string in stop_data.actType.split(','):
+                    reservation_ids.append(res_string.split('(')[1].removesuffix(')'))
+                return reservation_ids
+
+            stops_after_dispatch = traci.vehicle.getStops(id_vehicle)
+            stop_index = len(stops_after_dispatch)
+            stop_reservations = []
+            for req in vehicle_requests[0][::-1]:
+                # Note: Dispatched reservations at the same station may have been grouped into one stop,
+                # so we have to compute the correct position to insert the planned charging stops.
+                # Proceed backwards to avoid shifting indices.
+                if isinstance(req, orToolsDataModel.ChargingOpportunity):
+                    insertion_index = stop_index
+                    if len(stop_reservations) != 0:
+                        print('Warning: Charging was scheduled in the middle of a passenger stop. '
+                              'Delayed to afterwards in the simulation.')
+                        insertion_index += 1
+                    stop_id, stop_flag = req.get_stopping_point_id()
+                    traci.vehicle.insertStop(id_vehicle,
+                                             insertion_index,
+                                             edgeID=stop_id,
+                                             flags=stop_flag,  # Interpret edgeID as a chargingStationID instead
+                                             duration=req.charging_time)
+                    if verbose:
+                        print(f'Vehicle {id_vehicle}: Scheduled charging stop at {req.id_charging_station} '
+                              f'(route position {stop_index})')
+                else:
+                    if stop_reservations == []:
+                        stop_index -= 1
+                        stop_reservations = extract_reservation_ids(stops_after_dispatch[stop_index])
+                    if req.get_id() not in stop_reservations:
+                        raise ValueError('Did not find reservation id at right point in dispatch. '
+                                         'This should never happen!')
+                    stop_reservations.remove(req.get_id())
+
+
 def run(penalty_factor: str | int, end: int = None, interval: int = 30, time_limit: float = 10,
         cost_type: orToolsDataModel.CostType = orToolsDataModel.CostType.DISTANCE,
         drf: float = 1.5, waiting_time: int = 900, waiting_time_penalty: int = -1, number_charging_duplicates: int = 0,
@@ -269,18 +330,10 @@ def run(penalty_factor: str | int, end: int = None, interval: int = 30, time_lim
 
     solution_requests = None
     data_reservations = list()
+    data_vehicle_distances = dict()
     charging_opportunities = list()
-    hourly_distances = dict()  # Todo Philipp: Remove this
     while running:
-        print(f'Timestep: {timestep}')
         traci.simulationStep(timestep)
-
-        ### Additional output  # Todo Philipp: Remove this
-        if timestep % 3600 == 0:
-            hour = int(timestep / 3600)
-            orToolsDataModel.get_energy_consumption_estimate(traci.vehicle.getTaxiFleet(-1), number_charging_duplicates>0)
-            hourly_distances[hour] = orToolsDataModel.PREVIOUS_DISTANCES.copy()
-        ### End additional output
 
         # termination condition
         if timestep > end:
@@ -337,67 +390,13 @@ def run(penalty_factor: str | int, end: int = None, interval: int = 30, time_lim
                 print('Start creating the model.')
             data = create_data_model(fleet, cost_type, drf, waiting_time, waiting_time_penalty, int(end),
                                      fix_allocation, solution_requests, penalty_factor,
-                                     data_reservations, charging_opportunities, timestep, verbose)
+                                     data_reservations, charging_opportunities, data_vehicle_distances, timestep,
+                                     verbose)
             data_reservations = data.reservations
+            data_vehicle_distances = data.vehicle_distances
             solution_requests = dispatch(time_limit, solution_requests, data, verbose)
             if solution_requests is not None:
-                for index_vehicle, vehicle_requests in solution_requests.items():  # for each vehicle
-                    id_vehicle = fleet[index_vehicle]
-                    stops_before_dispatch = traci.vehicle.getStops(id_vehicle)  # Todo Philipp: remove debug
-                    # First, dispatch the taxi for all customer reservations
-                    reservations_order = [res.reservation.id for res in vehicle_requests[0]
-                                          if isinstance(res, orToolsDataModel.Reservation)]  # [0] for route
-                    if verbose:
-                        print(f"Dispatching {id_vehicle} with {reservations_order}")
-                        print(f"Costs for {id_vehicle}: {vehicle_requests[1]}")
-                    if fix_allocation and not reservations_order:  # ignore empty reservations if allocation is fixed
-                        continue
-                    if reservations_order:
-                        traci.vehicle.dispatchTaxi(id_vehicle, reservations_order)  # overwrite existing dispatch
-                    stops_after_dispatch = traci.vehicle.getStops(id_vehicle)  # Todo Philipp: remove debug
-
-                    def extract_reservation_ids(stop_data: StopData):
-                        # We extract the reservation ids from the actType, which has the form
-                        # "pickup person_id_1 (reservation_id_1),pickup person_id_2(reservation_id_2)"
-                        if not ('pickup' in stop_data.actType or 'dropOff' in stop_data.actType):
-                            return None
-                        reservation_ids = []
-                        for res_string in stop_data.actType.split(','):
-                            reservation_ids.append(res_string.split('(')[1].removesuffix(')'))
-                        return reservation_ids
-
-                    stop_index = len(stops_after_dispatch)
-                    stop_reservations = []
-                    for req in vehicle_requests[0][::-1]:
-                        # Note: Dispatched reservations at the same station may have been grouped into one stop,
-                        # so we have to compute the correct position to insert the planned charging stops.
-                        # Proceed backwards to avoid shifting indices.
-                        if isinstance(req, orToolsDataModel.ChargingOpportunity):
-                            insertion_index = stop_index
-                            if len(stop_reservations) != 0:
-                                print('Warning: Charging was scheduled in the middle of a passenger stop. '
-                                      'Delayed to afterwards in the simulation.')
-                                insertion_index += 1
-                            stop_id, stop_flag = req.get_stopping_point_id()
-                            traci.vehicle.insertStop(id_vehicle,
-                                                     insertion_index,
-                                                     edgeID=stop_id,
-                                                     flags=stop_flag,  # Interpret edgeID as a chargingStationID instead
-                                                     duration=req.charging_time)
-                            if verbose:
-                                print(f'Vehicle {id_vehicle}: Scheduled charging stop at {req.id_charging_station} '
-                                      f'(route position {stop_index})')
-                        else:
-                            if stop_reservations == []:
-                                stop_index -= 1
-                                stop_reservations = extract_reservation_ids(stops_after_dispatch[stop_index])
-                            if req.get_id() not in stop_reservations:
-                                raise ValueError('Did not find reservation id at right point in dispatch. '
-                                                 'This should never happen!')
-                            stop_reservations.remove(req.get_id())
-
-                    stops_after_cs_scheduling = traci.vehicle.getStops(id_vehicle)  # Todo Philipp: remove debug
-                    print('')  # Todo Philipp: Remove
+                execute_requests(solution_requests, fleet, fix_allocation, number_charging_duplicates > 0, verbose)
             else:
                 if verbose:
                     print("Found no solution, continue...")
@@ -442,8 +441,8 @@ def get_arguments() -> argparse.Namespace:
                     "does not change anymore")
     ap.add_argument("-w", "--waiting-time", type=ap.time, default=900,
                     help="maximum waiting time to serve a request in s")
-    ap.add_argument("--waiting-time-penalty", type=int, default=False,
-                    help="penalty per second over waiting-time (summed over all passengers);"
+    ap.add_argument("--waiting-time-penalty", type=int, default=-1,
+                    help="penalty per second over waiting-time (for each passenger separately);"
                          "if -1: waiting-time is interpreted as a hard boundary")
     ap.add_argument("-p", "--penalty-factor", type=dynamic_or_int, default=PENALTY_FACTOR,
                     help="factor on penalty for rejecting requests, must be 'dynamic' or an integer (e.g. 100000)")
@@ -491,9 +490,6 @@ def main():
     # this is the normal way of using traci. sumo is started as a
     # subprocess and then the python script connects and runs
     traci.start([arguments.sumoBinary, "-c", arguments.sumo_config], traceFile=arguments.trace_file)
-
-    # Todo Philipp: Find better solution for this
-    orToolsDataModel.PREVIOUS_DISTANCES = dict()
 
     try:
         run(arguments.penalty_factor, arguments.end, arguments.interval,
